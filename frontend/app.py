@@ -1,12 +1,3 @@
-"""
-CodeSense - Enterprise Code Quality Platform (Streamlit Front-End)
-
-Run the backend first:
-    python -m uvicorn backend.main:app --reload --port 8000
-Then start the dashboard:
-    streamlit run app.py
-"""
-
 import csv
 import html as _html
 import io
