@@ -28,6 +28,7 @@ STATUS_OPTIONS = ["Open", "In Progress", "Resolved", "Accepted Risk"]
 PAGES = [
     "Overview",
     "Explorer",
+    "GitHub Analyzer",
     "Risk Analysis",
     "Files",
     "Metrics",
@@ -67,7 +68,17 @@ ICONS = {
     "clock": "M12 22a10 10 0 1 0 0-20a10 10 0 0 0 0 20z M12 6v6l4 2",
 }
 
-NAV_ICONS = ["grid", "search", "alert", "folder", "chart", "file", "spark", "info"]
+NAV_ICONS = [
+    "grid",
+    "search",
+    "code",
+    "alert",
+    "folder",
+    "chart",
+    "file",
+    "spark",
+    "info",
+]
 
 
 def _icon_url(path):
@@ -1541,6 +1552,284 @@ elif page == "Explorer":
             if wide_button("Generate AI explanation", "explorer_ai_explain"):
                 run_ai_explain(ai_payload(risk), timeout=60)
 
+
+# ============================================================
+# PAGE: GITHUB ANALYZER
+# ============================================================
+
+elif page == "GitHub Analyzer":
+    page_header(
+        "GitHub Analyzer",
+        "Analyse any Python repository",
+        "Scan public GitHub repositories and evaluate code quality, complexity and maintainability.",
+    )
+
+    section(
+        "Repository input",
+        "Enter the URL of a public GitHub repository",
+    )
+
+    with st.container(border=True):
+        github_url = st.text_input(
+            "GitHub repository URL",
+            placeholder="https://github.com/owner/repository",
+            key="github_repository_url",
+        )
+
+        analyze_clicked = st.button(
+            "Analyse Repository",
+            type="primary",
+            use_container_width=True,
+            key="analyse_github_repository",
+        )
+
+    if analyze_clicked:
+        if not github_url.strip():
+            st.warning("Please enter a GitHub repository URL.")
+
+        else:
+            try:
+                with st.spinner(
+                    "Fetching repository and analysing Python files..."
+                ):
+                    response = requests.post(
+                        f"{API_URL}/analyze-github",
+                        json={"repo_url": github_url.strip()},
+                        timeout=180,
+                    )
+
+                if response.status_code == 200:
+                    result = response.json()
+
+                    st.session_state["github_analysis_result"] = result
+                    st.success("Repository analysis completed successfully!")
+
+                else:
+                    st.error(
+                        f"Analysis failed (HTTP {response.status_code})"
+                    )
+                    try:
+                        st.error(response.json().get("detail", response.text))
+                    except ValueError:
+                        st.code(response.text[:1500])
+
+            except requests.exceptions.Timeout:
+                st.error(
+                    "The analysis timed out. Try a smaller repository."
+                )
+
+            except requests.exceptions.ConnectionError:
+                st.error(
+                    "Cannot connect to the backend. "
+                    "Make sure FastAPI is running."
+                )
+
+            except Exception as error:
+                st.error(f"Unexpected error: {error}")
+
+    github_result = st.session_state.get(
+        "github_analysis_result"
+    )
+
+    if github_result:
+        st.markdown("---")
+
+        repository_name = github_result.get(
+            "repository", "Unknown repository"
+        )
+
+        page_header(
+            "Analysis Results",
+            repository_name,
+            f"Default branch: {github_result.get('default_branch', 'Unknown')}",
+        )
+
+        st.markdown(
+            f"**Repository:** [{repository_name}]"
+            f"({github_result.get('repository_url', '')})"
+        )
+
+        summary = github_result.get("summary", {})
+        metrics = github_result.get("code_metrics", {})
+        quality = github_result.get("quality", {})
+        risk_summary = github_result.get("risk_summary", {})
+        risks = github_result.get("risk_details", [])
+        files = github_result.get("files", [])
+
+        kpi_cards(
+            [
+                (
+                    "Files analysed",
+                    summary.get("files_analyzed", 0),
+                    "Python files",
+                    "",
+                    "folder",
+                    "indigo",
+                ),
+                (
+                    "Lines of code",
+                    summary.get("total_lines_of_code", 0),
+                    "Total source lines",
+                    "",
+                    "code",
+                    "violet",
+                ),
+                (
+                    "Functions",
+                    summary.get("total_functions", 0),
+                    "Detected functions",
+                    "",
+                    "chart",
+                    "sky",
+                ),
+                (
+                    "Classes",
+                    summary.get("total_classes", 0),
+                    "Detected classes",
+                    "",
+                    "layers",
+                    "amber",
+                ),
+            ]
+        )
+
+        section("Repository quality", "Overall maintainability assessment")
+
+        score_col, detail_col = st.columns([1, 2])
+
+        with score_col:
+            st.metric(
+                "Quality score",
+                f"{quality.get('quality_score', 0)}/100",
+            )
+            st.metric(
+                "Rating",
+                quality.get("rating", "Unknown"),
+            )
+
+        with detail_col:
+            st.metric(
+                "Average complexity",
+                metrics.get("average_complexity", 0),
+            )
+            st.metric(
+                "Maximum complexity",
+                metrics.get("maximum_complexity", 0),
+            )
+            st.metric(
+                "Average function length",
+                metrics.get("average_function_length", 0),
+            )
+
+        section("Risk summary", "Detected code quality issues")
+
+        r1, r2, r3 = st.columns(3)
+
+        r1.metric(
+            "Total risks",
+            risk_summary.get("total_risks", 0),
+        )
+        r2.metric(
+            "High risks",
+            risk_summary.get("high_risks", 0),
+        )
+        r3.metric(
+            "Medium risks",
+            risk_summary.get("medium_risks", 0),
+        )
+
+        if risks:
+            st.dataframe(
+                [
+                    {
+                        "File": risk.get("file"),
+                        "Function": risk.get("function"),
+                        "Severity": risk.get("severity"),
+                        "Complexity": risk.get("complexity"),
+                        "Length": risk.get("length"),
+                        "Arguments": risk.get("arguments"),
+                        "Reasons": ", ".join(
+                            risk.get("reasons", [])
+                        ),
+                    }
+                    for risk in risks
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            section(
+                "Improvement recommendations",
+                "Suggested actions from the risk engine",
+            )
+
+            for risk in risks:
+                with st.expander(
+                    f"{risk['function']} · {risk['severity']} · {risk['file']}"
+                ):
+                    st.markdown("**Why this function was flagged**")
+
+                    for reason in risk.get("reasons", []):
+                        st.write(f"• {reason}")
+
+                    st.markdown("**Recommended improvements**")
+
+                    for recommendation in risk.get(
+                        "recommendations", []
+                    ):
+                        st.write(f"• {recommendation}")
+
+        else:
+            st.success(
+                "No risks were detected by the current risk rules."
+            )
+
+        section(
+            "Scanned Python files",
+            "Browse the files included in this analysis",
+        )
+
+        for file_result in files:
+            filename = file_result.get("file", "Unknown file")
+
+            with st.expander(filename):
+                if "error" in file_result:
+                    st.warning(file_result["error"])
+                    continue
+
+                st.write(
+                    f"Lines of code: "
+                    f"{file_result.get('lines_of_code', 0)}"
+                )
+
+                st.write(
+                    f"Functions: "
+                    f"{len(file_result.get('functions', []))}"
+                )
+
+                st.write(
+                    f"Classes: "
+                    f"{len(file_result.get('classes', []))}"
+                )
+
+                if file_result.get("functions"):
+                    st.dataframe(
+                        file_result["functions"],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+        st.download_button(
+            "Download GitHub Analysis JSON",
+            data=json.dumps(
+                github_result,
+                indent=2,
+                default=str,
+            ),
+            file_name="codesense-github-analysis.json",
+            mime="application/json",
+            use_container_width=True,
+        )
 
 # ============================================================
 # PAGE: RISK ANALYSIS
