@@ -1,20 +1,13 @@
 
 import json
-import tempfile
-from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+import urllib.error
+import urllib.request
+from pathlib import PurePosixPath
 
 from backend.analyzer.python_analyzer import PythonAnalyzer
 
 
 class GitHubRepositoryScanner:
-
-    API_BASE = "https://api.github.com"
-    MAX_FILES = 50
-    MAX_FILE_SIZE = 200_000
-    TIMEOUT = 15
 
     EXCLUDED_DIRECTORIES = {
         ".git",
@@ -46,25 +39,31 @@ class GitHubRepositoryScanner:
         ".min.py",
     )
 
-    def __init__(self, repository_url):
-        self.repository_url = repository_url
-        self.owner, self.repo = self._parse_url()
+    MAX_FILES = 50
+    MAX_FILE_SIZE = 200_000
 
-    def _parse_url(self):
-        parsed = urlparse(self.repository_url)
+    def __init__(self):
+        self.analyzer = PythonAnalyzer()
 
-        if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
-            raise ValueError("Please provide a valid public GitHub HTTPS URL.")
+    def _parse_url(self, repo_url):
+        repo_url = repo_url.strip().rstrip("/")
 
-        parts = [part for part in parsed.path.strip("/").split("/") if part]
+        prefix = "https://github.com/"
 
-        if len(parts) != 2:
+        if not repo_url.startswith(prefix):
+            raise ValueError("Please provide a valid HTTPS GitHub repository URL.")
+
+        path = repo_url[len(prefix):].split("/")
+
+        if len(path) != 2 or not all(path):
             raise ValueError(
-                "Use a repository URL like https://github.com/owner/repository"
+                "Repository URL must look like https://github.com/owner/repository"
             )
 
-        owner, repo = parts
-        repo = repo.removesuffix(".git")
+        owner, repo = path
+
+        if repo.endswith(".git"):
+            repo = repo[:-4]
 
         if not owner or not repo:
             raise ValueError("Invalid GitHub repository URL.")
@@ -72,71 +71,36 @@ class GitHubRepositoryScanner:
         return owner, repo
 
     def _get_json(self, url):
-        request = Request(
+        request = urllib.request.Request(
             url,
             headers={
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "CodeSense-AI/1.0"
-            }
+                "User-Agent": "CodeSense-AI",
+            },
         )
 
-        try:
-            with urlopen(request, timeout=self.TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode("utf-8"))
 
-        except HTTPError as error:
-            if error.code == 404:
-                raise ValueError("Repository not found or it is private.")
-
-            if error.code == 403:
-                raise RuntimeError(
-                    "GitHub API rate limit reached. Try again later."
-                )
-
-            raise RuntimeError(f"GitHub API returned HTTP {error.code}.")
-
-        except URLError:
-            raise RuntimeError("Could not connect to GitHub.")
-
-    def _get_file_content(self, branch, file_path):
-        encoded_owner = quote(self.owner, safe="")
-        encoded_repo = quote(self.repo, safe="")
-        encoded_branch = quote(branch, safe="/")
-        encoded_path = quote(file_path, safe="/")
-
-        url = (
-            f"https://raw.githubusercontent.com/"
-            f"{encoded_owner}/{encoded_repo}/"
-            f"{encoded_branch}/{encoded_path}"
-        )
-
-        request = Request(
+    def _get_file_content(self, url):
+        request = urllib.request.Request(
             url,
-            headers={"User-Agent": "CodeSense-AI/1.0"}
+            headers={"User-Agent": "CodeSense-AI"},
         )
 
-        try:
-            with urlopen(request, timeout=self.TIMEOUT) as response:
-                content = response.read(self.MAX_FILE_SIZE + 1)
-
-            if len(content) > self.MAX_FILE_SIZE:
-                return None
-
-            return content.decode("utf-8")
-
-        except (HTTPError, URLError, UnicodeDecodeError):
-            return None
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.read().decode("utf-8", errors="replace")
 
     def _is_excluded(self, file_path):
-        path = Path(file_path)
-        directory_parts = {
-            part.lower() for part in path.parts[:-1]
-        }
+        path = PurePosixPath(file_path)
+
+        if any(
+            part.lower() in self.EXCLUDED_DIRECTORIES
+            for part in path.parts[:-1]
+        ):
+            return True
 
         filename = path.name.lower()
-
-        if directory_parts.intersection(self.EXCLUDED_DIRECTORIES):
-            return True
 
         if filename.endswith(self.GENERATED_SUFFIXES):
             return True
@@ -144,16 +108,17 @@ class GitHubRepositoryScanner:
         return False
 
     def _get_code_type(self, file_path):
-        path = Path(file_path)
-        directory_parts = {
-            part.lower() for part in path.parts[:-1]
-        }
-
+        path = PurePosixPath(file_path)
         filename = path.name.lower()
 
+        if any(
+            part.lower() in self.TEST_DIRECTORIES
+            for part in path.parts[:-1]
+        ):
+            return "test"
+
         if (
-            directory_parts.intersection(self.TEST_DIRECTORIES)
-            or filename.startswith("test_")
+            filename.startswith("test_")
             or filename.endswith("_test.py")
             or filename == "conftest.py"
         ):
@@ -161,44 +126,76 @@ class GitHubRepositoryScanner:
 
         return "production"
 
-    def scan(self):
+    def _analyze_source(self, file_path, source_code):
+        import ast
 
-        repository_url = (
-            f"{self.API_BASE}/repos/"
-            f"{quote(self.owner, safe='')}/{quote(self.repo, safe='')}"
-        )
+        try:
+            tree = ast.parse(source_code)
 
-        repository = self._get_json(repository_url)
-        branch = repository.get("default_branch")
+            functions = []
+            classes = []
 
-        if not branch:
-            raise RuntimeError(
-                "Could not identify the repository's default branch."
-            )
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    functions.append(
+                        self.analyzer.analyze_function(node)
+                    )
+
+                elif isinstance(node, ast.ClassDef):
+                    classes.append(node.name)
+
+            lines = source_code.splitlines()
+
+            return {
+                "file": file_path,
+                "lines_of_code": sum(
+                    1 for line in lines if line.strip()
+                ),
+                "functions": functions,
+                "classes": classes,
+                "function_count": len(functions),
+                "class_count": len(classes),
+                "code_type": self._get_code_type(file_path),
+            }
+
+        except SyntaxError as error:
+            return {
+                "file": file_path,
+                "error": f"Syntax error: {error}",
+                "code_type": self._get_code_type(file_path),
+            }
+
+    def scan(self, repo_url):
+        owner, repo = self._parse_url(repo_url)
+
+        api_url = f"https://api.github.com/repos/{owner}/{repo}"
+
+        repository_info = self._get_json(api_url)
+
+        default_branch = repository_info["default_branch"]
 
         tree_url = (
-            f"{repository_url}/git/trees/"
-            f"{quote(branch, safe='/')}?recursive=1"
+            f"https://api.github.com/repos/{owner}/{repo}"
+            f"/git/trees/{default_branch}?recursive=1"
         )
 
-        tree = self._get_json(tree_url)
+        tree_data = self._get_json(tree_url)
 
-        if tree.get("truncated"):
-            raise RuntimeError(
-                "Repository is too large for a complete scan. "
-                "Please try a smaller repository."
+        if tree_data.get("truncated"):
+            raise ValueError(
+                "Repository is too large to scan completely. "
+                "Try a smaller repository."
             )
 
         python_files = []
 
-        for item in tree.get("tree", []):
+        for item in tree_data.get("tree", []):
+            file_path = item.get("path", "")
 
             if item.get("type") != "blob":
                 continue
 
-            file_path = item.get("path", "")
-
-            if not file_path.lower().endswith(".py"):
+            if not file_path.endswith(".py"):
                 continue
 
             if self._is_excluded(file_path):
@@ -207,74 +204,40 @@ class GitHubRepositoryScanner:
             if item.get("size", 0) > self.MAX_FILE_SIZE:
                 continue
 
-            python_files.append({
-                "path": file_path,
-                "code_type": self._get_code_type(file_path)
-            })
+            python_files.append(item)
 
-        if not python_files:
-            raise ValueError(
-                "No eligible Python files were found in this repository."
-            )
-
-        if len(python_files) > self.MAX_FILES:
-            raise ValueError(
-                f"Repository contains too many eligible Python files. "
-                f"Maximum supported: {self.MAX_FILES}."
-            )
+        python_files = python_files[:self.MAX_FILES]
 
         results = []
 
-        for python_file in python_files:
+        for item in python_files:
+            file_path = item["path"]
 
-            file_path = python_file["path"]
-            code_type = python_file["code_type"]
-
-            source_code = self._get_file_content(branch, file_path)
-
-            if source_code is None:
-                results.append({
-                    "file": file_path,
-                    "code_type": code_type,
-                    "error": "File could not be downloaded or decoded."
-                })
-                continue
+            raw_url = (
+                f"https://raw.githubusercontent.com/"
+                f"{owner}/{repo}/{default_branch}/{file_path}"
+            )
 
             try:
-                with tempfile.TemporaryDirectory() as temp_dir:
+                source_code = self._get_file_content(raw_url)
 
-                    temporary_file = Path(temp_dir) / "source.py"
+                result = self._analyze_source(
+                    file_path,
+                    source_code,
+                )
 
-                    temporary_file.write_text(
-                        source_code,
-                        encoding="utf-8"
-                    )
+                results.append(result)
 
-                    analyzer = PythonAnalyzer(temporary_file)
-                    result = analyzer.analyze()
-
-                    result["file"] = file_path
-                    result["code_type"] = code_type
-
-                    results.append(result)
-
-            except SyntaxError as error:
+            except (urllib.error.URLError, TimeoutError, UnicodeError) as error:
                 results.append({
                     "file": file_path,
-                    "code_type": code_type,
-                    "error": f"Python syntax error: {error}"
-                })
-
-            except Exception as error:
-                results.append({
-                    "file": file_path,
-                    "code_type": code_type,
-                    "error": str(error)
+                    "error": str(error),
+                    "code_type": self._get_code_type(file_path),
                 })
 
         return {
-            "repository": repository.get("full_name"),
-            "repository_url": repository.get("html_url"),
-            "default_branch": branch,
-            "files": results
+            "repository": repository_info.get("full_name"),
+            "repository_url": repository_info.get("html_url"),
+            "default_branch": default_branch,
+            "files": results,
         }
